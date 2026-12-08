@@ -1127,8 +1127,9 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             key.reshape(-1, self.kv_size),
         )
 
-        md = _get_hpu_metadata(num_tokens)
-        if md is None:
+        projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
+        attn_out = self._qsa_sparse_core(query, key, v, gate, projected_qk, positions_1d, num_tokens)
+        if attn_out is None:
             # Profiling / dummy runs: zero output, no cache writes.
             return torch.zeros(
                 num_tokens,
@@ -1136,10 +1137,35 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
+        output, _ = self.o_proj(attn_out.reshape(num_tokens, -1))
+        return output
+
+    @torch._dynamo.disable
+    def _qsa_sparse_core(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        v: torch.Tensor,
+        gate: torch.Tensor,
+        projected_qk: torch.Tensor,
+        positions_1d: torch.Tensor,
+        num_tokens: int,
+    ) -> torch.Tensor | None:
+        """Indexer plan, KV store and sparse attention, always run eagerly.
+
+        Kept out of torch.compile regions: it does host syncs (metadata
+        .item(), keep.any()), data-dependent shapes (boolean-mask row
+        selection) and in-place index_copy_ into the aliased KV/side caches,
+        which HPU torch.compile can silently drop (see qwen3_5
+        _save_ssm_state). Returns the attention output (consumed by o_proj,
+        so the call is never dropped), or None for profiling/dummy runs.
+        """
+        md = _get_hpu_metadata(num_tokens)
+        if md is None:
+            return None
 
         logical_positions = md.logical_positions()
         seq_lens = md.seq_lens_per_request()
-        projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         plan = self.indexer(
             projected_qk,
             positions_1d,
@@ -1160,7 +1186,7 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             vc.view(vc.shape[0], -1).index_copy_(0, slots[keep], v_rows[keep])
 
         query = query.view(-1, self.num_heads, self.head_dim)
-        attn_out = hpu_qsa_sparse_paged_attention(
+        return hpu_qsa_sparse_paged_attention(
             query,
             kc,
             vc,
@@ -1172,8 +1198,6 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
             self.num_kv_heads,
             md.block_size,
         )
-        output, _ = self.o_proj(attn_out.reshape(num_tokens, -1))
-        return output
 
 
 # ---------------------------------------------------------------------------
@@ -1740,14 +1764,25 @@ class HpuQwen4ExpPLELayer(nn.Module):
         self._decode_state_update(conv_input, md, flat_ids)
         return out
 
+    # Always eager: host syncs (.item() slot/qlen reads), Python ints used as
+    # shapes, and in-place writes to the conv_state / ngram_history side
+    # caches, which HPU torch.compile can silently drop. The returned hidden
+    # states are consumed by the decoder layer, so the call is never dropped.
+    @torch._dynamo.disable
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
-        md: HpuQwen4ExpForwardMetadata,
+        md: HpuQwen4ExpForwardMetadata | None = None,
     ) -> torch.Tensor:
         device = hidden_states.device
         flat_ids = input_ids.reshape(-1).to(torch.int64)
+        if md is None:
+            # Compiled decoder layers do not receive the metadata object (it
+            # would put a fresh per-step Python object into dynamo guards).
+            md = _get_hpu_metadata(int(flat_ids.shape[0]))
+            if md is None:
+                raise RuntimeError("PLE inputs were not prepared")
 
         if md.is_prompt:
             slot = self._prefill_slot(md)
@@ -1862,8 +1897,10 @@ class HpuQwen4ExpDecoderLayer(nn.Module):
                 hidden_states = attn_hc.combine(hidden_states, prev_block_output, prev_injection)
                 prev_block_output = None
                 prev_injection = None
-            if input_ids is None or ple_md is None:
+            if input_ids is None:
                 raise RuntimeError("PLE inputs were not prepared")
+            # ple_md is None when this layer is torch.compiled; the PLE layer
+            # (always eager) then fetches the metadata itself.
             hidden_states = self.ple(hidden_states, input_ids, ple_md)
 
         # Fuse a pending combine with this HC module's mix when possible.
@@ -2008,12 +2045,16 @@ class HpuQwen4ExpModel(nn.Module):
         block_output = None
         injection = None
         for layer in self.layers:
+            # Regional compilation wraps each decoder layer (OptimizedModule
+            # has _orig_mod). Keep the per-step metadata object out of the
+            # compiled region; its eager callees fetch it from the context.
+            layer_md = None if hasattr(layer, "_orig_mod") else ple_md
             hidden_states, block_output, injection = layer(
                 hidden_states=hidden_states,
                 prev_block_output=block_output,
                 prev_injection=injection,
                 positions=positions,
-                ple_md=ple_md,
+                ple_md=layer_md,
                 input_ids=input_ids,
             )
         multi_hidden, sample_hidden, _ = \
