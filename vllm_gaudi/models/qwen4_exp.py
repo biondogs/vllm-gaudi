@@ -167,7 +167,9 @@ def _gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
 #   id duplicated within one request's run of entries denotes the
 #   tail-partial block followed by the full re-write (occurrence scan
 #   recovers order).  slot_mapping holds num_slots (the _PAD_SLOT_ID) or
-#   -1 on padding rows.  seq_lens_tensor holds total sequence lengths.
+#   -1 on padding rows.  seq_lens_tensor holds the per-request scheduled
+#   token count (1 per request), NOT the total sequence length; decode
+#   positions come from the runner's input positions instead.
 # ---------------------------------------------------------------------------
 
 
@@ -1139,6 +1141,14 @@ class HpuQwen4ExpQSAAttention(nn.Module, AttentionLayerBase):
 
         logical_positions = md.logical_positions()
         seq_lens = md.seq_lens_per_request()
+        if not md.is_prompt:
+            # For hybrid models the decode metadata's seq_lens_tensor holds the
+            # per-request scheduled-token count (1 per request), not the total
+            # sequence length, so take the absolute positions from the
+            # runner's input positions instead.
+            pos = positions_1d.reshape(-1).to(torch.int64)
+            logical_positions = torch.where(md.token_mask, pos, torch.zeros_like(pos))
+            seq_lens = pos[:md.num_real_reqs] + 1
         projected_qk, _ = self.indexer.index_qk_proj(hidden_states)
         plan = self.indexer(
             projected_qk,
@@ -1729,7 +1739,10 @@ class HpuQwen4ExpPLELayer(nn.Module):
         # state[safe] is [R, C, win]; gather along win.
         state_rows = state[safe]  # [R, C, win]
         state_taps = state_rows[:, :, state_idx].transpose(1, 2)  # [R, K, C]
-        taps = state_taps.to(conv_input.dtype).float()
+        # Taps past the state window (h == STATE_LEN, the last tap) read the
+        # current token's input, as in prefill and upstream ops/ple.py.
+        current = conv_input[:num_reqs].unsqueeze(1).expand(-1, self.conv_kernel_size, -1)
+        taps = torch.where(from_state.view(1, -1, 1), state_taps.to(conv_input.dtype), current).float()
         conv_out = torch.einsum("rkc,ck->rc", taps, weights)
         conv_out = conv_out.to(gated_output.dtype).float()
         conv_out = torch.nn.functional.silu(conv_out).to(gated_output.dtype)
